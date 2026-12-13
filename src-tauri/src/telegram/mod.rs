@@ -2637,7 +2637,19 @@ async fn handle_authorized_message(
                     crate::engine::prompt_queue::QueuedPrompt::new(&cid, prompt_text.clone(), "telegram");
                 item.tg_chat_id = Some(tg_chat_id);
                 item.tg_message_id = msg["message_id"].as_i64();
-                let items = ctx.prompt_queue.add(item.clone()).await;
+                item.attachments = match collect_tg_attachments(tg_client, &msg, &cid).await {
+                    Ok(files) => files.into_iter().map(|a| crate::engine::prompt_queue::QueuedAttachment {
+                        name: a.name, path: a.path, kind: a.kind, data_url: None,
+                    }).collect(),
+                    Err(e) => {
+                        let _ = tg_client.send_html(tg_chat_id, &escape_html(&e), None).await;
+                        return;
+                    }
+                };
+                let Ok(items) = ctx.prompt_queue.add(item.clone()).await else {
+                    let _ = tg_client.send_html(tg_chat_id, "Не удалось сохранить очередь.", None).await;
+                    return;
+                };
                 emit_prompt_queue_updated(ctx, &cid, &items).await;
                 let token = store_choices(choices_arc, tg_chat_id, "queue", vec![item.id.clone(), cid.clone()]).await;
                 let short: String = prompt_text.chars().take(120).collect();
@@ -2671,6 +2683,7 @@ async fn handle_authorized_message(
                     choices_owned,
                     config_owned,
                     config_path_owned,
+                    None,
                 )
                 .await;
             });
@@ -2721,7 +2734,10 @@ async fn handle_callback_query(
             send_or_edit(tg_client, tg_chat_id, Some(msg_id), "Задача уже неактуальна.", None).await;
             return;
         };
-        let items = ctx.prompt_queue.remove(&chat_id, &item_id).await;
+        let Ok(items) = ctx.prompt_queue.remove(&chat_id, &item_id).await else {
+            send_or_edit(tg_client, tg_chat_id, Some(msg_id), "Не удалось изменить очередь.", None).await;
+            return;
+        };
         emit_prompt_queue_updated(ctx, &chat_id, &items).await;
         let text = format!("🗑 <b>Задача удалена из очереди</b>\n\n<i>Осталось: {}</i>", items.len());
         send_or_edit(tg_client, tg_chat_id, Some(msg_id), &text, None).await;
@@ -2735,14 +2751,21 @@ async fn handle_callback_query(
             send_or_edit(tg_client, tg_chat_id, Some(msg_id), "Задача уже неактуальна.", None).await;
             return;
         };
-        let Some(item) = ctx.prompt_queue.take_specific(&chat_id, &item_id).await else {
+        let Ok(Some(item)) = ctx.prompt_queue.take_specific(&chat_id, &item_id).await else {
             send_or_edit(tg_client, tg_chat_id, Some(msg_id), "Задача уже отправлена.", None).await;
             return;
         };
         let remaining = ctx.prompt_queue.list(&chat_id).await;
         emit_prompt_queue_updated(ctx, &chat_id, &remaining).await;
         if ctx.stream_mgr.get_session(&chat_id).await.is_some() {
-            match ctx.stream_mgr.inject_intervention(&chat_id, item.text.clone()).await {
+            let result = if item.attachments.is_empty() {
+                ctx.stream_mgr.inject_intervention(&chat_id, item.text.clone()).await
+            } else {
+                Err("Вложения можно отправить только отдельным ходом.".into())
+            };
+            let _ = ctx.prompt_queue.finish(&chat_id, &item.id, result.is_ok()).await;
+            emit_prompt_queue_updated(ctx, &chat_id, &ctx.prompt_queue.list(&chat_id).await).await;
+            match result {
                 Ok(()) => {
                     let text = format!(
                         "▶️ <b>Задача отправлена в текущий ход</b>\n\n<code>{}</code>",
@@ -2784,6 +2807,7 @@ async fn handle_callback_query(
                 choices_owned,
                 config_owned,
                 config_path_owned,
+                Some(item),
             )
             .await;
         });
@@ -3293,6 +3317,7 @@ async fn run_telegram_agent_turn(
     choices_arc: Arc<RwLock<HashMap<String, Vec<String>>>>,
     config_arc: Arc<RwLock<TelegramConfigFile>>,
     config_path_arc: Arc<RwLock<Option<PathBuf>>>,
+    queued: Option<&crate::engine::prompt_queue::QueuedPrompt>,
 ) -> String {
     let (provider, model) =
         match resolve_provider_and_model(&ctx, &providers_snap, &sessions, tg_chat_id).await {
@@ -3305,25 +3330,32 @@ async fn run_telegram_agent_turn(
             }
         };
 
-    let chat_id = match ensure_active_chat(
-        &ctx,
-        &sessions,
-        tg_chat_id,
-        &model.id,
-        Some(if prompt_text.is_empty() {
-            "Telegram Files"
-        } else {
-            &prompt_text
-        }),
-    )
-    .await
-    {
-        Ok(cid) => cid,
-        Err(e) => {
-            let _ = tg_client
-                .send_html(tg_chat_id, &escape_html(&format_user_error(&e)), None)
-                .await;
+    let chat_id = if let Some(item) = queued {
+        if ctx.app_state.db.get_chat(&item.chat_id).is_err() {
             return String::new();
+        }
+        item.chat_id.clone()
+    } else {
+        match ensure_active_chat(
+            &ctx,
+            &sessions,
+            tg_chat_id,
+            &model.id,
+            Some(if prompt_text.is_empty() {
+                "Telegram Files"
+            } else {
+                &prompt_text
+            }),
+        )
+        .await
+        {
+            Ok(cid) => cid,
+            Err(e) => {
+                let _ = tg_client
+                    .send_html(tg_chat_id, &escape_html(&format_user_error(&e)), None)
+                    .await;
+                return String::new();
+            }
         }
     };
 
@@ -3354,11 +3386,17 @@ async fn run_telegram_agent_turn(
     };
     let workspace_str = workspace_path.to_string_lossy().to_string();
 
-    let tg_attachments = match collect_tg_attachments(&tg_client, &msg, &chat_id).await {
-        Ok(items) => items,
-        Err(e) => {
-            let _ = tg_client.send_html(tg_chat_id, &escape_html(&e), None).await;
-            return String::new();
+    let tg_attachments = if let Some(item) = queued {
+        item.attachments.iter().map(|a| TgAttachment {
+            name: a.name.clone(), kind: a.kind.clone(), path: a.path.clone(),
+        }).collect()
+    } else {
+        match collect_tg_attachments(&tg_client, &msg, &chat_id).await {
+            Ok(items) => items,
+            Err(e) => {
+                let _ = tg_client.send_html(tg_chat_id, &escape_html(&e), None).await;
+                return String::new();
+            }
         }
     };
 
@@ -3453,6 +3491,9 @@ async fn run_telegram_agent_turn(
     let pending_user_msg = build_tg_user_msg(&ctx, &model.id, &agent_prompt, audio_parts, &file_atts).await;
 
     if ctx.stream_mgr.get_session(&chat_id).await.is_some() {
+        if queued.is_some() {
+            return String::new();
+        }
         match ctx
             .stream_mgr
             .inject_intervention(&chat_id, user_display_text)
@@ -4302,6 +4343,7 @@ async fn run_tg_turn_draining(
     choices_arc: Arc<RwLock<HashMap<String, Vec<String>>>>,
     config_arc: Arc<RwLock<TelegramConfigFile>>,
     config_path_arc: Arc<RwLock<Option<PathBuf>>>,
+    mut queued: Option<crate::engine::prompt_queue::QueuedPrompt>,
 ) {
     let mut next_msg = msg;
     let mut next_text = prompt_text;
@@ -4317,12 +4359,19 @@ async fn run_tg_turn_draining(
             choices_arc.clone(),
             config_arc.clone(),
             config_path_arc.clone(),
+            queued.as_ref(),
         )
         .await;
+        if let Some(item) = queued.take() {
+            if ctx.prompt_queue.finish(&item.chat_id, &item.id, !chat_id.is_empty()).await.is_err() {
+                return;
+            }
+            emit_prompt_queue_updated(&ctx, &item.chat_id, &ctx.prompt_queue.list(&item.chat_id).await).await;
+        }
         if chat_id.is_empty() {
             return;
         }
-        let Some(item) = ctx.prompt_queue.take_next(&chat_id).await else {
+        let Ok(Some(item)) = ctx.prompt_queue.take_telegram(&chat_id, tg_chat_id).await else {
             return;
         };
         let remaining = ctx.prompt_queue.list(&chat_id).await;
@@ -4344,7 +4393,8 @@ async fn run_tg_turn_draining(
                 .await;
         }
         next_msg = json!({ "message_id": item.tg_message_id.unwrap_or(0) });
-        next_text = item.text;
+        next_text = item.text.clone();
+        queued = Some(item);
     }
 }
 

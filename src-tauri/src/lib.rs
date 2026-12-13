@@ -1,3 +1,8 @@
+// The GNU library test harness also imports Common Controls v6.
+#[cfg(all(test, windows, target_env = "gnu"))]
+#[link(name = "resource", kind = "static", modifiers = "-bundle")]
+extern "C" {}
+
 pub mod db;
 pub mod engine;
 pub mod error;
@@ -148,6 +153,7 @@ pub fn build_http_client(
 ) -> Result<reqwest::Client, String> {
     let mut builder = reqwest::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(20))
+        .read_timeout(std::time::Duration::from_secs(90))
         .tcp_keepalive(std::time::Duration::from_secs(15))
         .pool_idle_timeout(std::time::Duration::from_secs(90))
         .pool_max_idle_per_host(10)
@@ -329,14 +335,8 @@ async fn delete_chat(state: State<'_, AppManagedState>, id: String) -> Result<()
     }
     let _ = state.stream_mgr.cancel_session(&id).await;
     let _ = state.tool_dispatcher.pty_manager.kill_all_for_chat(&id);
-    let chat_ws = state::AppState::resolve_install_workspace().join(&id);
-    if chat_ws.exists() {
-        let _ = std::fs::remove_dir_all(&chat_ws);
-    }
-    let chat_tmp = state::AppState::resolve_chat_temp_dir(Some(&id));
-    if chat_tmp.exists() {
-        let _ = std::fs::remove_dir_all(&chat_tmp);
-    }
+    // The chat workspace can contain the only copy of user documents.
+    state.prompt_queue.clear(&id).await?;
     state
         .app_state
         .db
@@ -591,6 +591,9 @@ async fn rewind_checkpoint(
         .get_checkpoint(&checkpoint_id)
         .map_err(|e| e.to_string())?;
 
+    if cp.chat_id != chat_id {
+        return Err("Checkpoint belongs to another conversation".into());
+    }
     let norm_mode = mode.trim().to_lowercase();
     let do_code = norm_mode == "code" || norm_mode == "both";
     let do_conv = norm_mode == "conversation" || norm_mode == "both";
@@ -612,7 +615,12 @@ async fn rewind_checkpoint(
             serde_json::from_str(&cp.manifest_json).map_err(|e| e.to_string())?;
         let mut expected_hashes: std::collections::HashMap<String, String> =
             std::collections::HashMap::new();
-        if let Ok(evts) = state.app_state.db.list_events_since(&chat_id, 0) {
+        let mut cursor = 0;
+        loop {
+            let evts = state.app_state.db.list_events_since(&chat_id, cursor)
+                .map_err(|e| e.to_string())?;
+            let Some(last) = evts.last() else { break };
+            cursor = last.seq;
             for ev in evts {
                 if ev.kind == "file_patched" {
                     if let (Some(fp), Some(ah)) = (
@@ -1156,43 +1164,24 @@ async fn sync_chat_context(
     is_pinned: Option<bool>,
     streaming_only: Option<bool>,
 ) -> Result<(), String> {
-    let db = &state.app_state.db;
-    db.sync_chat_context(&chat_id, &title, &messages_json)
-        .map_err(|e| e.to_string())?;
-    let is_streaming = streaming_only.unwrap_or(false);
-
-    let has_messages = serde_json::from_str::<Vec<serde_json::Value>>(&messages_json)
-        .map(|v| !v.is_empty())
-        .unwrap_or(false);
-    let resolved_title = if title.trim().is_empty() || title == "New task" {
-        if !has_messages {
-            return Ok(());
+    let db = state.app_state.db.clone();
+    tokio::task::spawn_blocking(move || {
+        let parsed = serde_json::from_str::<Vec<serde_json::Value>>(&messages_json)
+            .map_err(|e| format!("Invalid chat history: {e}"))?;
+        if parsed.iter().any(|m| !m["role"].is_string() || !m["content"].is_string()) {
+            return Err("Invalid message in chat history".to_string());
         }
-        "Chat".to_string()
-    } else {
-        title.clone()
-    };
-
-    let now = chrono::Utc::now().to_rfc3339();
-    if let Ok(existing) = db.get_chat(&chat_id) {
-        if !title.trim().is_empty() && title != "New task" && existing.title != title {
-            let _ = db.update_chat_title(&chat_id, &title);
-        }
-        let next_proj = project_path.as_deref().map(|x| x.trim()).filter(|x| !x.is_empty());
-        if existing.project_id.as_deref() != next_proj {
-            let _ = db.update_chat_project(&chat_id, next_proj);
-        }
-        if let Some(mid) = model_id.as_deref().map(|x| x.trim()).filter(|x| !x.is_empty()) {
-            if existing.model_id != mid {
-                let _ = db.update_chat_model(&chat_id, mid);
+        let has_messages = !parsed.is_empty();
+        let resolved_title = if title.trim().is_empty() || title == "New task" {
+            if !has_messages {
+                return Ok(());
             }
-        }
-        if let Some(pinned) = is_pinned {
-            if existing.is_pinned != pinned {
-                let _ = db.update_chat_pinned(&chat_id, pinned);
-            }
-        }
-    } else {
+            "Chat".to_string()
+        } else {
+            title.clone()
+        };
+
+        let now = chrono::Utc::now().to_rfc3339();
         let chat = db::chats::Chat {
             id: chat_id.clone(),
             project_id: project_path.clone().filter(|s| !s.trim().is_empty()),
@@ -1203,10 +1192,6 @@ async fn sync_chat_context(
             created_at: now.clone(),
             updated_at: now.clone(),
         };
-        let _ = db.create_chat(&chat);
-    }
-
-    if let Ok(parsed) = serde_json::from_str::<Vec<serde_json::Value>>(&messages_json) {
         let clean_pairs: Vec<(String, String, Option<String>)> = parsed
             .iter()
             .filter_map(|item| {
@@ -1235,43 +1220,9 @@ async fn sync_chat_context(
                 }
             })
             .collect();
-        let existing = db.list_messages(&chat_id).unwrap_or_default();
-        let prefix_matches = clean_pairs.len() >= existing.len()
-            && existing
-                .iter()
-                .zip(clean_pairs.iter())
-                .all(|(ex, (r, c, _))| ex.role == *r && ex.content.trim() == c.trim());
-
-        if prefix_matches {
-            if clean_pairs.len() > existing.len() {
-                let mut seq = existing.last().map(|m| m.sequence_num).unwrap_or(0);
-                for (role, content, msg_model) in clean_pairs.into_iter().skip(existing.len()) {
-                    seq += 1;
-                    let msg = db::chats::Message {
-                        id: uuid::Uuid::new_v4().to_string(),
-                        chat_id: chat_id.clone(),
-                        role,
-                        content,
-                        model_id: msg_model,
-                        reasoning_content: None,
-                        tool_calls: None,
-                        tool_call_id: None,
-                        sequence_num: seq,
-                        created_at: now.clone(),
-                    };
-                    let _ = db.create_message(&msg);
-                }
-            }
-        } else if !is_streaming {
-            let _ = db.replace_chat_messages(&chat_id, &clean_pairs);
-            let _ = db.delete_checkpoint(&format!("tg_ctx:{}", chat_id));
-            let _ = db.delete_checkpoint(&format!("full_ctx:{}", chat_id));
-        }
-    }
-    if is_streaming {
-        db.checkpoint_wal();
-    }
-    Ok(())
+        db.save_ui_history(&chat, &messages_json, &clean_pairs, is_pinned, streaming_only.unwrap_or(false))
+            .map_err(|e| e.to_string())
+    }).await.map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -1693,7 +1644,7 @@ async fn get_chat_recovery_snapshot(
             .unwrap_or(0);
 
         if let Some((ckpt_json, ckpt_ts)) = full_ckpt {
-            if cached.is_none() || ckpt_ts_ms > cached_ts_ms + 2000 {
+            if cached.is_none() || ckpt_ts_ms > cached_ts_ms {
                 let cached_json_ref = cached.as_ref().map(|(_, j, _)| j.as_str());
                 let model_id = chat_meta.as_ref().map(|c| c.model_id.as_str()).filter(|s| !s.is_empty());
                 if let Some(recovered_json) =
@@ -1828,6 +1779,7 @@ pub struct AttachmentInput {
     pub name: Option<String>,
     pub path: Option<String>,
     pub kind: Option<String>,
+    #[serde(alias = "dataUrl")]
     pub data_url: Option<String>,
 }
 
@@ -1955,11 +1907,7 @@ async fn build_user_msg_with_attachments(
             } else {
                 match transcribe_attachment_audio(mgr, &att, whisper_model, None).await {
                     Ok(text) if !text.trim().is_empty() => {
-                        if prompt.trim().is_empty() {
-                            if let Some(llm::request_compat::ContentPart::Text { text: t }) = parts.first_mut() {
-                                *t = text.trim().to_string();
-                            }
-                        }
+                        extra_notes.push(format!("[Transcript of {}] {}", name, text.trim()));
                     }
                     Ok(_) => {
                         if prompt.trim().is_empty() {
@@ -2023,7 +1971,6 @@ async fn start_chat_stream(
     theme_id: Option<String>,
     on_event: Channel<serde_json::Value>,
 ) -> Result<String, String> {
-    let session = state.stream_mgr.create_session(&chat_id).await;
     let session_id = chat_id.clone();
 
     let install_ws = state::AppState::resolve_install_workspace();
@@ -2118,6 +2065,7 @@ async fn start_chat_stream(
     let provider_name = resolved_provider;
     let base_url = resolved_url;
 
+    let session = state.stream_mgr.create_session(&chat_id).await;
     if !is_theme_mode && is_direct_image_model(&model_id) {
         let out_base = if !tools_ws_path.as_os_str().is_empty() {
             tools_ws_path.clone()
@@ -2189,13 +2137,16 @@ async fn start_chat_stream(
                     "png"
                 };
                 let out_file = img_dir.join(format!("gen_{}.{}", chrono::Utc::now().timestamp_millis(), ext));
+                if !sess_img.is_active() {
+                    return Err("User canceled execution".into());
+                }
                 std::fs::write(&out_file, &bytes).map_err(|e| e.to_string())?;
                 Ok(out_file.to_string_lossy().to_string())
             }
             .await;
 
             if !sess_img.is_active() {
-                mgr_img.remove_session(&cid_img).await;
+                mgr_img.remove_session_if_current(&cid_img, &sess_img).await;
                 return;
             }
             match gen_res {
@@ -2221,7 +2172,7 @@ async fn start_chat_stream(
                     let _ = on_evt_img.send(json!({ "type": "error", "message": e }));
                 }
             }
-            mgr_img.remove_session(&cid_img).await;
+            mgr_img.remove_session_if_current(&cid_img, &sess_img).await;
         });
         return Ok(session_id);
     }
@@ -2360,7 +2311,10 @@ async fn start_chat_stream(
                     json!({ "type": "error", "message": error })
                 }
             };
-            let _ = on_event_clone.send(val);
+            let terminal = matches!(val["type"].as_str(), Some("done" | "error"));
+            if on_event_clone.send(val).is_err() || terminal {
+                break;
+            }
         }
     });
 
@@ -2418,7 +2372,7 @@ async fn start_chat_stream(
                 let sys_prompt = "You are OmniHarness Theme Designer, a specialized UI/CSS/SVG engineer. Customize the OmniHarness interface theme in real time using ONLY your theme_* tools. Always call theme_get_dom_spec and theme_read_current first, then apply clean valid CSS (using [data-omni-*] selectors, CSS variables, @keyframes, @font-face, omni-asset:// URLs), SVG icons via theme_set_icon, and UI text/language overrides via theme_set_texts.".to_string();
                 h.push(llm::request_compat::ChatMessage::system(sys_prompt));
                 h.extend(initial_history);
-            } else if !initial_history.is_empty() {
+            } else if !initial_history.is_empty() || pending_user_msg.is_some() {
                 let sys_prompt = engine::prompt_builder::PromptBuilder::build_system_prompt(
                     &engine::role_permissions::AgentRole::Main,
                     &workspace_str,
@@ -2655,7 +2609,7 @@ async fn start_chat_stream(
                     break Ok(());
                 }
 
-                let verdict = engine::goal_loop::evaluate_transcript(
+                let evaluation = engine::goal_loop::evaluate_transcript(
                     &http_client,
                     &provider_name,
                     &base_url,
@@ -2665,8 +2619,11 @@ async fn start_chat_stream(
                     &model_id,
                     &g.condition,
                     &history,
-                )
-                .await;
+                );
+                let verdict = tokio::select! {
+                    _ = session.cancelled() => break Err("User canceled execution".to_string()),
+                    result = evaluation => result,
+                };
 
                 match verdict {
                     Ok(engine::goal_loop::EvaluatorVerdict::Met { reason }) => {
@@ -3227,28 +3184,25 @@ async fn install_app_to_dir(install_dir: String) -> Result<String, String> {
         .file_name()
         .unwrap_or_else(|| std::ffi::OsStr::new("omni-harness.exe"));
     let target_exe = target_dir.join(exe_name);
-    if current_exe != target_exe {
-        let _ = std::fs::copy(&current_exe, &target_exe);
-        if let Some(src_dir) = current_exe.parent() {
-            if let Ok(entries) = std::fs::read_dir(src_dir) {
-                for entry in entries.flatten() {
-                    let p = entry.path();
-                    if p.is_file() {
-                        if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
-                            if ext.eq_ignore_ascii_case("dll") {
-                                if let Some(fname) = p.file_name() {
-                                    let _ = std::fs::copy(&p, target_dir.join(fname));
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
+    let loader = "WebView2Loader.dll";
+    let src = current_exe.with_file_name(loader);
+    let dest = target_dir.join(loader);
+    if src != dest || !dest.is_file() {
+        let bytes = match std::fs::read(&src) {
+            Ok(data) if !data.is_empty() => data,
+            _ if !EMBEDDED_WEBVIEW2_DLL.is_empty() => EMBEDDED_WEBVIEW2_DLL.to_vec(),
+            _ => return Err(format!("Missing or empty {loader}")),
+        };
+        db::atomic_write(&dest, &bytes).map_err(|e| e.to_string())?;
     }
-    let wv2_dest = target_dir.join("WebView2Loader.dll");
-    if !wv2_dest.exists() && !EMBEDDED_WEBVIEW2_DLL.is_empty() {
-        let _ = std::fs::write(&wv2_dest, EMBEDDED_WEBVIEW2_DLL);
+    if current_exe != target_exe {
+        let tmp = target_dir.join(format!(".install-{}.tmp", uuid::Uuid::new_v4()));
+        if let Err(e) = std::fs::copy(&current_exe, &tmp)
+            .and_then(|_| std::fs::rename(&tmp, &target_exe))
+        {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.to_string());
+        }
     }
     Ok(target_exe.to_string_lossy().to_string())
 }
@@ -3686,7 +3640,7 @@ async fn queue_list(
     state: State<'_, AppManagedState>,
     chat_id: String,
 ) -> Result<Vec<engine::prompt_queue::QueuedPrompt>, String> {
-    Ok(state.prompt_queue.list(&chat_id).await)
+    state.prompt_queue.try_list(&chat_id).await
 }
 
 #[tauri::command]
@@ -3713,7 +3667,7 @@ async fn queue_add(
             })
             .collect();
     }
-    let items = state.prompt_queue.add(item).await;
+    let items = state.prompt_queue.add(item).await?;
     let _ = app.emit(
         "prompt-queue-updated",
         json!({ "chatId": chat_id, "items": items }),
@@ -3728,7 +3682,7 @@ async fn queue_remove(
     chat_id: String,
     id: String,
 ) -> Result<Vec<engine::prompt_queue::QueuedPrompt>, String> {
-    let items = state.prompt_queue.remove(&chat_id, &id).await;
+    let items = state.prompt_queue.remove(&chat_id, &id).await?;
     let _ = app.emit(
         "prompt-queue-updated",
         json!({ "chatId": chat_id, "items": items }),
@@ -3742,7 +3696,7 @@ async fn queue_clear(
     state: State<'_, AppManagedState>,
     chat_id: String,
 ) -> Result<Vec<engine::prompt_queue::QueuedPrompt>, String> {
-    let items = state.prompt_queue.clear(&chat_id).await;
+    let items = state.prompt_queue.clear(&chat_id).await?;
     let _ = app.emit(
         "prompt-queue-updated",
         json!({ "chatId": chat_id, "items": items }),
@@ -3751,12 +3705,26 @@ async fn queue_clear(
 }
 
 #[tauri::command]
+async fn queue_finish(
+    app: tauri::AppHandle,
+    state: State<'_, AppManagedState>,
+    chat_id: String,
+    id: String,
+    accepted: bool,
+) -> Result<(), String> {
+    state.prompt_queue.finish(&chat_id, &id, accepted).await?;
+    let items = state.prompt_queue.list(&chat_id).await;
+    let _ = app.emit("prompt-queue-updated", json!({ "chatId": chat_id, "items": items }));
+    Ok(())
+}
+
+#[tauri::command]
 async fn queue_take_next(
     app: tauri::AppHandle,
     state: State<'_, AppManagedState>,
     chat_id: String,
 ) -> Result<Option<engine::prompt_queue::QueuedPrompt>, String> {
-    let taken = state.prompt_queue.take_next(&chat_id).await;
+    let taken = state.prompt_queue.take_next(&chat_id).await?;
     if taken.is_some() {
         let items = state.prompt_queue.list(&chat_id).await;
         let _ = app.emit(
@@ -3774,7 +3742,7 @@ async fn queue_take_specific(
     chat_id: String,
     id: String,
 ) -> Result<Option<engine::prompt_queue::QueuedPrompt>, String> {
-    let taken = state.prompt_queue.take_specific(&chat_id, &id).await;
+    let taken = state.prompt_queue.take_specific(&chat_id, &id).await?;
     if taken.is_some() {
         let items = state.prompt_queue.list(&chat_id).await;
         let _ = app.emit(
@@ -4304,6 +4272,7 @@ pub fn run() {
             queue_add,
             queue_remove,
             queue_clear,
+            queue_finish,
             queue_take_next,
             queue_take_specific,
             model_native_audio,
@@ -4563,11 +4532,14 @@ async fn cu_close_window(hwnd: usize) -> Result<serde_json::Value, String> {
 async fn get_settings() -> Result<Option<serde_json::Value>, String> {
     tokio::task::spawn_blocking(|| {
         let path = state::AppState::resolve_data_dir().join("settings.json");
-        if !path.exists() {
+        if !path.try_exists().map_err(|e| e.to_string())? {
             return Ok(None);
         }
         let raw = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
         let parsed: serde_json::Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+        if !parsed.is_object() {
+            return Err("Invalid settings object".into());
+        }
         Ok(Some(parsed))
     })
     .await

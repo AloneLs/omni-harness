@@ -67,7 +67,14 @@ pub fn atomic_write(path: &Path, data: &[u8]) -> Result<(), AppError> {
         Some(parent) => parent.join(temp_name),
         None => PathBuf::from(temp_name),
     };
-    std::fs::write(&temp_path, data)?;
+    use std::io::Write;
+    let mut file = std::fs::File::create_new(&temp_path)?;
+    let written = file.write_all(data).and_then(|_| file.sync_all());
+    drop(file);
+    if let Err(err) = written {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(err.into());
+    }
     if let Err(err) = std::fs::rename(&temp_path, path) {
         let _ = std::fs::remove_file(&temp_path);
         return Err(err.into());
@@ -401,11 +408,18 @@ impl Database {
     pub fn rollback_file_snapshot(&self, snapshot_id: &str) -> Result<FileSnapshot, AppError> {
         let snapshot = self.get_file_snapshot(snapshot_id)?;
         let target_path = PathBuf::from(&snapshot.file_path);
+        let expected = snapshot.after_blob.as_deref()
+            .ok_or_else(|| AppError::Database("Snapshot has no verification data".into()))?;
+        if std::fs::read(&target_path)? != expected {
+            return Err(AppError::Database(format!(
+                "File changed since this edit: {}", target_path.display()
+            )));
+        }
         if snapshot.existed_before {
-            if let Some(ref data) = snapshot.before_blob {
-                atomic_write(&target_path, data)?;
-            }
-        } else if target_path.exists() {
+            let data = snapshot.before_blob.as_deref()
+                .ok_or_else(|| AppError::Database("Snapshot has no original data".into()))?;
+            atomic_write(&target_path, data)?;
+        } else {
             std::fs::remove_file(&target_path)?;
         }
         Ok(snapshot)
@@ -705,6 +719,11 @@ impl Database {
         tx.execute(
             "DELETE FROM messages WHERE chat_id = ?1 AND sequence_num > ?2",
             rusqlite::params![chat_id, message_seq],
+        )?;
+        tx.execute("DELETE FROM chat_context_cache WHERE chat_id = ?1", [chat_id])?;
+        tx.execute(
+            "DELETE FROM agent_checkpoints WHERE chat_id IN (?1, ?2)",
+            rusqlite::params![format!("full_ctx:{chat_id}"), format!("tg_ctx:{chat_id}")],
         )?;
         tx.execute("DELETE FROM agent_checkpoints WHERE chat_id = ?1", [chat_id])?;
         tx.commit()?;

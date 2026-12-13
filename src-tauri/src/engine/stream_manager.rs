@@ -73,6 +73,16 @@ impl SessionHandle {
         }
     }
 
+    pub fn append_streaming_delta(&self, delta: &str, reasoning: bool) {
+        if let Ok(mut live) = self.live_context.write() {
+            if reasoning {
+                live.streaming_reasoning.push_str(delta);
+            } else {
+                live.streaming_text.push_str(delta);
+            }
+        }
+    }
+
     pub fn clear_streaming_buffers(&self) {
         if let Ok(mut guard) = self.live_context.write() {
             guard.streaming_text.clear();
