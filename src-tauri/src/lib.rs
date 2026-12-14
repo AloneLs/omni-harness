@@ -490,26 +490,14 @@ async fn get_turn_file_diffs(
     state: State<'_, AppManagedState>,
     snapshot_ids: Vec<String>,
 ) -> Result<Vec<TurnFileDiff>, String> {
-    let mut order: Vec<String> = Vec::new();
-    let mut by_path: std::collections::HashMap<String, (Option<Vec<u8>>, Option<Vec<u8>>, bool)> =
-        std::collections::HashMap::new();
-
-    for sid in snapshot_ids {
-        if let Ok(snap) = state.app_state.db.get_file_snapshot(&sid) {
-            let entry = by_path.entry(snap.file_path.clone()).or_insert_with(|| {
-                order.push(snap.file_path.clone());
-                (snap.before_blob.clone(), snap.after_blob.clone(), snap.existed_before)
-            });
-            if snap.after_blob.is_some() {
-                entry.1 = snap.after_blob;
-            }
-            entry.2 = entry.2 || snap.existed_before;
-        }
-    }
-
-    let mut out = Vec::with_capacity(order.len());
-    for path in order {
-        let Some((before_b, after_b, existed_before)) = by_path.remove(&path) else { continue };
+    let db = state.app_state.db.clone();
+    tokio::task::spawn_blocking(move || {
+        let files = db.fold_file_snapshots(&snapshot_ids, None).map_err(|e| e.to_string())?;
+        let mut out = Vec::with_capacity(files.len());
+        for file in files {
+            let db::FileSnapshot {
+                file_path: path, before_blob: before_b, after_blob: after_b, existed_before, ..
+            } = file;
             let before_text = before_b
                 .as_deref()
                 .map(|b| String::from_utf8_lossy(b).to_string())
@@ -537,8 +525,25 @@ async fn get_turn_file_diffs(
                 removed_lines: removed,
                 existed_before,
             });
-    }
-    Ok(out)
+        }
+        Ok(out)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn rollback_file_snapshots(
+    state: State<'_, AppManagedState>,
+    chat_id: String,
+    snapshot_ids: Vec<String>,
+) -> Result<(), String> {
+    let db = state.app_state.db.clone();
+    tokio::task::spawn_blocking(move || {
+        db.rollback_file_snapshots(&chat_id, &snapshot_ids).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -2146,6 +2151,7 @@ async fn start_chat_stream(
             .await;
 
             if !sess_img.is_active() {
+                let _ = on_evt_img.send(json!({ "type": "error", "message": "User canceled execution" }));
                 mgr_img.remove_session_if_current(&cid_img, &sess_img).await;
                 return;
             }
@@ -2519,7 +2525,6 @@ async fn start_chat_stream(
 
             let mut first_turn = true;
             loop {
-                let hist_len_before = history.len();
                 let turn_res = engine::single_agent::SingleAgentRunner::run_turn(
                     &http_client,
                     &chat_id_str,
@@ -2585,10 +2590,7 @@ async fn start_chat_stream(
                     break Ok(());
                 }
 
-                let used_tools_this_turn = history[hist_len_before..]
-                    .iter()
-                    .any(|m| m.role == "tool" || m.tool_calls.as_ref().map(|v| !v.is_empty()).unwrap_or(false));
-                if used_tools_this_turn {
+                if session.turn_used_tools() {
                     g.zero_tool_streak = 0;
                 } else {
                     g.zero_tool_streak += 1;
@@ -3723,8 +3725,9 @@ async fn queue_take_next(
     app: tauri::AppHandle,
     state: State<'_, AppManagedState>,
     chat_id: String,
+    expected_id: Option<String>,
 ) -> Result<Option<engine::prompt_queue::QueuedPrompt>, String> {
-    let taken = state.prompt_queue.take_next(&chat_id).await?;
+    let taken = state.prompt_queue.take_next(&chat_id, expected_id.as_deref()).await?;
     if taken.is_some() {
         let items = state.prompt_queue.list(&chat_id).await;
         let _ = app.emit(
@@ -4166,6 +4169,7 @@ pub fn run() {
             get_file_snapshot,
             list_snapshots_for_chat,
             rollback_file_snapshot,
+            rollback_file_snapshots,
             get_turn_file_diffs,
             get_events_since,
             list_session_checkpoints,

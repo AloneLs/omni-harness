@@ -318,20 +318,28 @@ impl Database {
     }
 
     pub fn create_message(&self, message: &Message) -> Result<(), AppError> {
-        let conn = self.conn.lock().map_err(|e| AppError::Database(e.to_string()))?;
+        use rusqlite::OptionalExtension;
+        let mut conn = self.conn.lock().map_err(|e| AppError::Database(e.to_string()))?;
+        let tx = conn.transaction()?;
         if message.role == "assistant" && !message.content.trim().is_empty() {
-            let mut chk = conn.prepare(
+            let mut chk = tx.prepare(
                 "SELECT role, content FROM messages WHERE chat_id = ?1 ORDER BY sequence_num DESC LIMIT 1"
             )?;
             let last_pair: Option<(String, String)> = chk
                 .query_row([&message.chat_id], |r| Ok((r.get(0)?, r.get(1)?)))
-                .ok();
+                .optional()?;
             if let Some((lr, lc)) = last_pair {
                 if lr == "assistant" && lc.trim() == message.content.trim() {
                     return Ok(());
                 }
             }
         }
+        Self::insert_message(&tx, message)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn insert_message(conn: &rusqlite::Connection, message: &Message) -> Result<(), AppError> {
         conn.execute(
             "INSERT INTO messages (id, chat_id, role, content, model_id, reasoning_content, tool_calls, tool_call_id, sequence_num, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
@@ -348,10 +356,49 @@ impl Database {
                 message.created_at
             ],
         )?;
-        let _ = conn.execute(
+        conn.execute(
             "UPDATE chats SET updated_at = ?1 WHERE id = ?2 AND updated_at < ?1",
             rusqlite::params![message.created_at, message.chat_id],
-        );
+        )?;
+        Ok(())
+    }
+
+    /// The incoming message is committed before inference. A stale result
+    /// must not overwrite a later send, edit or deletion during the turn.
+    pub fn finish_telegram_turn(
+        &self,
+        user_id: &str,
+        reply: &Message,
+        checkpoint: Option<&str>,
+        ui_json: &str,
+    ) -> Result<(), AppError> {
+        let mut conn = self.conn.lock().map_err(|e| AppError::Database(e.to_string()))?;
+        let tx = conn.transaction()?;
+        let id = &reply.chat_id;
+        let last: String = tx.query_row(
+            "SELECT id FROM messages WHERE chat_id = ?1 ORDER BY sequence_num DESC LIMIT 1",
+            [id],
+            |row| row.get(0),
+        )?;
+        if last != user_id {
+            return Err(AppError::InvalidState("Chat changed during Telegram turn".into()));
+        }
+        Self::insert_message(&tx, reply)?;
+        if let Some(json) = checkpoint {
+            for key in [id.clone(), format!("tg_ctx:{id}")] {
+                tx.execute(
+                    "INSERT OR REPLACE INTO agent_checkpoints (chat_id, history_json, updated_at)
+                     VALUES (?1, ?2, ?3)",
+                    rusqlite::params![key, json, reply.created_at],
+                )?;
+            }
+        }
+        tx.execute(
+            "INSERT OR REPLACE INTO chat_context_cache (chat_id, title, messages_json, updated_at)
+             SELECT id, title, ?2, ?3 FROM chats WHERE id = ?1",
+            rusqlite::params![id, ui_json, reply.created_at],
+        )?;
+        tx.commit()?;
         Ok(())
     }
 

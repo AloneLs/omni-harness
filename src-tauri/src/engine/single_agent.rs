@@ -570,6 +570,7 @@ impl SingleAgentRunner {
         history: &mut Vec<ChatMessage>,
         event_sender: mpsc::Sender<StreamEvent>,
     ) -> Result<TaskStateEnum, String> {
+        session.set_turn_used_tools(false);
         let _restore_windows = crate::tools::phantom_session::RestoreChatWindows(chat_id);
         let mut state = TaskStateEnum::Created;
         let _ = state.transition(TaskStateEnum::Planning);
@@ -1567,6 +1568,7 @@ Complete all remaining items and mark each one as completed via task_board(actio
                 .count() as u32;
             tools_called_this_turn = tools_called_this_turn.saturating_add(real_tools_in_step);
             if real_tools_in_step > 0 {
+                session.set_turn_used_tools(true);
                 history.retain(|m| m.name.as_deref() != Some("ephemeral_grounding_nudge"));
             }
 

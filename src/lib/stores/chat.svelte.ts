@@ -185,6 +185,7 @@ class ChatStore {
   private pendingPullAll = false;
   private startingChats = $state<Record<string, boolean>>({});
   private deletingChats = new Set<string>();
+  private telegramTurns = new Map<string, string>();
   private historyRevision = new Map<string, number>();
 
   private markHistoryChanged(id: string): void {
@@ -445,6 +446,7 @@ class ChatStore {
     delete this.reasoningElapsedByChat[id];
     delete this.streamTokenCountByChat[id];
     delete this.streamingChats[id];
+    this.telegramTurns.delete(id);
     this.queueReads.delete(id);
     delete this.pendingQueueByChat[id];
     delete this.draftTextByChat[id];
@@ -732,7 +734,8 @@ class ChatStore {
       }
     } catch {
       if (this.diffReview?.messageId === messageId) {
-        this.diffReview = { messageId, title, focusPath, files: [], loading: false };
+        this.diffReview = null;
+        await message('Cannot load the requested file snapshots.', { kind: 'error' });
       }
     }
   }
@@ -930,10 +933,11 @@ class ChatStore {
         if (this.disposed) { u3(); return; }
         this.unlisteners.push(u3);
 
-        const u4 = await listen<{ chatId?: string; items?: PendingQueueItem[] }>('prompt-queue-updated', (ev) => {
+        const u4 = await listen<{ chatId?: string; readyId?: string }>('prompt-queue-updated', (ev) => {
           const p = ev.payload;
           if (!p?.chatId) return;
           void this.refreshQueue(p.chatId);
+          if (p.readyId) void this.processNextInQueue(p.chatId, undefined, p.readyId);
         });
         if (this.disposed) { u4(); return; }
         this.unlisteners.push(u4);
@@ -959,7 +963,21 @@ class ChatStore {
   private handleTelegramStreamEvent(payload: any): void {
     const chatId = payload?.chatId;
     const evtType = payload?.type;
-    if (!chatId || !evtType) return;
+    const turnId = payload?.turnId;
+    if (!chatId || !evtType || typeof turnId !== 'string' || this.deletingChats.has(chatId)) return;
+    if (evtType === 'start') {
+      if (this.activeStreamMsgIdByChat[chatId] || this.startingChats[chatId] ||
+          this.telegramTurns.get(chatId) === turnId) return;
+      this.telegramTurns.set(chatId, turnId);
+      this.markHistoryChanged(chatId);
+    } else if (this.telegramTurns.get(chatId) !== turnId) {
+      return;
+    }
+    if (evtType === 'done' || evtType === 'error' || evtType === 'stopped') {
+      this.telegramTurns.delete(chatId);
+      this.markHistoryChanged(chatId);
+      this.flushSmoothBuffers(chatId);
+    }
 
     let sess = this.sessions.find((s) => s.id === chatId);
     if (evtType === 'start') {
@@ -994,7 +1012,7 @@ class ChatStore {
       const lastMsg = list[list.length - 1];
       if (userText && (!lastMsg || lastMsg.role !== 'user' || lastMsg.content !== userText)) {
         list.push({
-          id: `tg-u-${Date.now()}`,
+          id: turnId,
           chatId,
           role: 'user',
           content: userText,
@@ -1004,7 +1022,7 @@ class ChatStore {
       const tail = list[list.length - 1];
       if (!tail || tail.role !== 'assistant' || !tail.streaming) {
         list.push({
-          id: `tg-a-${Date.now()}`,
+          id: `tg-a-${turnId}`,
           chatId,
           role: 'assistant',
           content: '',
@@ -1313,6 +1331,7 @@ class ChatStore {
 
         if (shouldPullMsgs) {
           if (isBrandNew && !targetChatId) newChatPullBudget--;
+          if (this.telegramTurns.has(bc.id)) continue;
           const localMsgs = this.messagesByChat[bc.id] || [];
           const lastLocal = localMsgs[localMsgs.length - 1];
           const isTgStreaming = Boolean(this.streamingChats[bc.id]) && Boolean(lastLocal?.id?.startsWith('tg-'));
@@ -2227,6 +2246,7 @@ class ChatStore {
     if (!this.messagesByChat[chatId]) this.messagesByChat[chatId] = [];
     this.messagesByChat[chatId].push(assistantMessage);
     this.saveLocalOnly(chatId);
+    this.telegramTurns.delete(chatId);
     this.activeStreamMsgIdByChat[chatId] = assistantMsgId;
     this.streamingChats[chatId] = true;
     this.streamTokenCountByChat[chatId] = 0;
@@ -2281,12 +2301,13 @@ class ChatStore {
         this.finalizeRunningTools(list[idx], failed ? 'error' : 'success');
       }
       if (isCurrentStream) {
+        failed ||= Boolean(list[idx]?.error);
         if (!failed && this.activeChatId !== chatId) {
           const s = this.sessions.find((x) => x.id === chatId);
           if (s) s.hasUnreadCompletion = true;
         }
         await this.saveSessions(chatId);
-        if (!queued) await this.processNextInQueue(chatId);
+        if (!queued && !failed) await this.processNextInQueue(chatId);
       }
     }
   }
@@ -2513,6 +2534,7 @@ class ChatStore {
     const cid = targetChatId || this.activeChatId;
     if (!cid) return;
     if (this.startingChats[cid]) return;
+    this.telegramTurns.delete(cid);
     this.flushSmoothBuffers(cid);
     this.activeStreamMsgIdByChat[cid] = null;
     this.streamingChats[cid] = false;
@@ -2611,6 +2633,7 @@ class ChatStore {
     }
 
     this.canceledMsgIds.delete(targetMsg.id);
+    this.telegramTurns.delete(chatId);
     this.activeStreamMsgIdByChat[chatId] = targetMsg.id;
     this.streamingChats[chatId] = true;
     this.streamTokenCountByChat[chatId] = 0;
@@ -2665,7 +2688,7 @@ class ChatStore {
           sess.updatedAt = Date.now();
         }
         await this.saveSessions(chatId);
-        await this.processNextInQueue(chatId);
+        if (!failed && !targetMsg.error) await this.processNextInQueue(chatId);
       }
     }
   }
@@ -2730,8 +2753,9 @@ class ChatStore {
       const snapshots = new Set<string>();
       this.startingChats[chatId] = true;
       try {
-        for (const entry of list.slice(idx + 1).reverse()) {
-          for (const call of [...(entry.toolCalls || [])].reverse()) {
+        if (targetMsg.snapshotId) snapshots.add(targetMsg.snapshotId);
+        for (const entry of list.slice(idx + 1)) {
+          for (const call of entry.toolCalls || []) {
             if (call.status !== 'success' || !['edit_file', 'write_file', 'patch_file'].includes(call.toolName)) continue;
             const output: unknown = JSON.parse(call.output || '{}');
             if (!output || typeof output !== 'object' || !('snapshotId' in output) ||
@@ -2741,12 +2765,11 @@ class ChatStore {
             snapshots.add(output.snapshotId);
           }
         }
-        if (targetMsg.snapshotId) snapshots.add(targetMsg.snapshotId);
-        for (const snapshotId of snapshots) {
-          await invoke('rollback_file_snapshot', { snapshotId });
+        if (snapshots.size) {
+          await invoke('rollback_file_snapshots', { chatId, snapshotIds: [...snapshots] });
         }
       } catch (err) {
-        await message('Rollback stopped. Earlier files may already have been restored. ' + String(err), { kind: 'error' });
+        await message('Rollback stopped. ' + String(err), { kind: 'error' });
         return;
       } finally {
         delete this.startingChats[chatId];
@@ -2886,14 +2909,17 @@ class ChatStore {
     await this.processNextInQueue(cid, id);
   }
 
-  public async processNextInQueue(targetChatId?: string, id?: string): Promise<void> {
+  public async processNextInQueue(targetChatId?: string, id?: string, expectedId?: string): Promise<void> {
     const cid = targetChatId || this.activeChatId;
     if (!cid || this.deletingChats.has(cid) || this.startingChats[cid] || (!id && this.streamingChats[cid])) return;
     try {
       const item = await invoke<PendingQueueItem | null>(
-        id ? 'queue_take_specific' : 'queue_take_next', { chatId: cid, id }
+        id ? 'queue_take_specific' : 'queue_take_next', { chatId: cid, id, expectedId }
       );
-      if (!item) return;
+      if (!item) {
+        if (id) await this.refreshQueue(cid);
+        return;
+      }
       let accepted = false;
       try {
         if (id && this.streamingChats[cid]) await this.stopStreaming(cid, true);
@@ -2905,7 +2931,8 @@ class ChatStore {
         await invoke('queue_finish', { chatId: cid, id: item.id, accepted });
         await this.refreshQueue(cid);
       }
-      if (!this.messagesByChat[cid]?.at(-1)?.error) {
+      const last = this.messagesByChat[cid]?.at(-1);
+      if (last?.role === 'assistant' && !last.error && !this.canceledMsgIds.has(last.id)) {
         await this.processNextInQueue(cid);
       }
     } catch (err) {
@@ -3186,7 +3213,6 @@ class ChatStore {
       currentAssistantMsg.paused = false;
       this.finalizeRunningTools(currentAssistantMsg, 'success');
       this.scheduleTodoAutoHideIfTerminal(cid);
-      void this.saveSessions(cid);
     } else if (event.type === 'error') {
       currentAssistantMsg.imageGenerating = false;
       this.flushSmoothBuffers(cid);
@@ -3212,7 +3238,6 @@ class ChatStore {
         s.hasError = !isCancel;
         s.isPaused = false;
       }
-      void this.saveSessions(cid);
     }
   }
 }

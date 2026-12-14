@@ -182,11 +182,15 @@ impl PromptQueue {
         .await
     }
 
-    pub async fn take_next(&self, chat: &str) -> Result<Option<QueuedPrompt>, String> {
+    pub async fn take_next(
+        &self,
+        chat: &str,
+        expected: Option<&str>,
+    ) -> Result<Option<QueuedPrompt>, String> {
         if self.chats.read().await.get(chat).is_none_or(Vec::is_empty) {
             return Ok(None);
         }
-        self.claim(chat, None, None).await
+        self.claim(chat, None, None, expected).await
     }
 
     pub async fn take_specific(
@@ -194,7 +198,7 @@ impl PromptQueue {
         chat: &str,
         id: &str,
     ) -> Result<Option<QueuedPrompt>, String> {
-        self.claim(chat, Some(id), None).await
+        self.claim(chat, Some(id), None, None).await
     }
 
     pub async fn take_telegram(
@@ -205,7 +209,7 @@ impl PromptQueue {
         if self.chats.read().await.get(chat).is_none_or(Vec::is_empty) {
             return Ok(None);
         }
-        self.claim(chat, None, Some(target)).await
+        self.claim(chat, None, Some(target), None).await
     }
 
     async fn claim(
@@ -213,6 +217,7 @@ impl PromptQueue {
         chat: &str,
         id: Option<&str>,
         target: Option<i64>,
+        expected: Option<&str>,
     ) -> Result<Option<QueuedPrompt>, String> {
         self.update(chat, |items| {
             if items.iter().any(|i| i.running) {
@@ -222,6 +227,9 @@ impl PromptQueue {
                 Some(id) => items.iter_mut().find(|i| i.id == id)?,
                 None => items.first_mut().filter(|i| !i.interrupted)?,
             };
+            if expected.is_some_and(|id| item.id != id) {
+                return None;
+            }
             if target.is_some() && item.tg_chat_id != target {
                 return None;
             }
